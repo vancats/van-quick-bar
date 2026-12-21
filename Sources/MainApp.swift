@@ -5,6 +5,54 @@ import Foundation
 final class LauncherPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    weak var dragSearchField: NSTextField?
+    var onUserDragged: (() -> Void)?
+
+    func beginWindowDrag(with event: NSEvent) {
+        let originBefore = frame.origin
+        performDrag(with: event)
+        if frame.origin != originBefore {
+            onUserDragged?()
+        }
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown, event.clickCount == 1, shouldDragFromSearchField(event) {
+            if let field = dragSearchField {
+                if firstResponder !== field.currentEditor() {
+                    makeFirstResponder(field)
+                }
+                if let editor = field.currentEditor() as? NSTextView, !editor.hasMarkedText() {
+                    editor.selectedRange = NSRange(location: (editor.string as NSString).length, length: 0)
+                }
+            }
+            beginWindowDrag(with: event)
+            return
+        }
+        super.sendEvent(event)
+    }
+
+    private func shouldDragFromSearchField(_ event: NSEvent) -> Bool {
+        guard let field = dragSearchField, let contentView else { return false }
+        let locInContent = contentView.convert(event.locationInWindow, from: nil)
+        guard field.frame.contains(locInContent) else { return false }
+
+        let editor = field.currentEditor() as? NSTextView
+        let activeText = editor?.string ?? field.stringValue
+        if activeText.isEmpty {
+            return true
+        }
+        let locInField = field.convert(event.locationInWindow, from: nil)
+        let textWidth: CGFloat
+        if let tv = editor, let lm = tv.layoutManager, let tc = tv.textContainer {
+            textWidth = lm.usedRect(for: tc).width + tv.textContainerInset.width * 2
+        } else {
+            let font = field.font ?? .systemFont(ofSize: 22)
+            textWidth = (activeText as NSString).size(withAttributes: [.font: font]).width
+        }
+        return locInField.x > textWidth + 24
+    }
 }
 
 final class LauncherSurfaceView: NSVisualEffectView {
@@ -38,6 +86,10 @@ final class LauncherSurfaceView: NSVisualEffectView {
         applyColors()
     }
 
+    override func mouseDown(with event: NSEvent) {
+        (window as? LauncherPanel)?.beginWindowDrag(with: event)
+    }
+
     private func applyColors() {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         // High-opacity surface keeps text crisp even over bright or busy full-screen video
@@ -56,6 +108,7 @@ final class ResultRowView: NSView {
     private let subtitleLabel = NSTextField(labelWithString: "")
     private let shortcutLabel = NSTextField(labelWithString: "")
     private var baseSubtitle: String = ""
+    var onClick: ((NSEvent.ModifierFlags) -> Void)?
 
     var isSelected: Bool = false {
         didSet {
@@ -127,6 +180,30 @@ final class ResultRowView: NSView {
     func setSubtitleOverride(_ overrideText: String?) {
         subtitleLabel.stringValue = overrideText ?? baseSubtitle
     }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        frame.contains(point) ? self : nil
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let start = event.locationInWindow
+        let downFlags = event.modifierFlags
+        while let next = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            if next.type == .leftMouseDragged {
+                let p = next.locationInWindow
+                if hypot(p.x - start.x, p.y - start.y) >= 5 {
+                    (window as? LauncherPanel)?.beginWindowDrag(with: event)
+                    return
+                }
+            } else if next.type == .leftMouseUp {
+                let local = convert(next.locationInWindow, from: nil)
+                if bounds.contains(local) {
+                    onClick?(downFlags.union(next.modifierFlags))
+                }
+                return
+            }
+        }
+    }
 }
 
 final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate {
@@ -160,6 +237,9 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
     private let headerHeight: CGFloat = 56
     private let rowHeight: CGFloat = 50
     private let maxVisibleRows = 8
+    private static let savedAnchorXKey = "QuickBar.panelAnchorX"
+    private static let savedAnchorTopYKey = "QuickBar.panelAnchorTopY"
+    private var anchorTopY: CGFloat?
 
     init(config: AppConfig) {
         self.config = config
@@ -214,8 +294,13 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
+        panel.isMovable = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.delegate = self
+        panel.dragSearchField = searchField
+        panel.onUserDragged = { [weak self] in
+            self?.saveCurrentPanelPosition()
+        }
 
         let visualEffect = LauncherSurfaceView(frame: panel.contentView!.bounds)
         visualEffect.autoresizingMask = [.width, .height]
@@ -386,20 +471,108 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         hide()
     }
 
+    static func resolvePanelOrigin(
+        savedAnchor: CGPoint?,
+        panelSize: CGSize,
+        screens: [CGRect],
+        fallbackScreen: CGRect
+    ) -> CGPoint {
+        if let anchor = savedAnchor {
+            let headerRect = CGRect(
+                x: anchor.x,
+                y: anchor.y - panelSize.height,
+                width: panelSize.width,
+                height: panelSize.height
+            )
+            var matchedScreen: CGRect?
+            var bestArea: CGFloat = 0
+            for screen in screens {
+                let overlap = screen.intersection(headerRect)
+                if !overlap.isNull && overlap.width > 0 && overlap.height > 0 {
+                    let area = overlap.width * overlap.height
+                    if area > bestArea {
+                        bestArea = area
+                        matchedScreen = screen
+                    }
+                }
+            }
+            if let vf = matchedScreen {
+                let minX = vf.minX
+                let maxX = max(vf.minX, vf.maxX - panelSize.width)
+                let clampedX = min(max(anchor.x, minX), maxX)
+                let minTopY = vf.minY + panelSize.height
+                let maxTopY = max(minTopY, vf.maxY)
+                let clampedTopY = min(max(anchor.y, minTopY), maxTopY)
+                return CGPoint(x: clampedX, y: clampedTopY - panelSize.height)
+            }
+        }
+        let x = fallbackScreen.midX - panelSize.width / 2
+        let topY = fallbackScreen.minY + fallbackScreen.height * 0.76
+        return CGPoint(x: x, y: topY - panelSize.height)
+    }
+
+    private func loadSavedAnchor() -> CGPoint? {
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: Self.savedAnchorXKey) != nil,
+              defaults.object(forKey: Self.savedAnchorTopYKey) != nil else {
+            return nil
+        }
+        return CGPoint(
+            x: defaults.double(forKey: Self.savedAnchorXKey),
+            y: defaults.double(forKey: Self.savedAnchorTopYKey)
+        )
+    }
+
+    private func saveCurrentPanelPosition() {
+        let topY = panel.frame.maxY
+        anchorTopY = topY
+        let defaults = UserDefaults.standard
+        defaults.set(Double(panel.frame.minX), forKey: Self.savedAnchorXKey)
+        defaults.set(Double(topY), forKey: Self.savedAnchorTopYKey)
+    }
+
+    func resetPanelPosition() {
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: Self.savedAnchorXKey)
+        defaults.removeObject(forKey: Self.savedAnchorTopYKey)
+        anchorTopY = nil
+        if panel.isVisible {
+            let previousHeight = panel.frame.height
+            panel.setFrame(
+                NSRect(x: panel.frame.minX, y: panel.frame.maxY - headerHeight, width: panelWidth, height: headerHeight),
+                display: false
+            )
+            positionPanel()
+            if previousHeight != headerHeight {
+                resizePanel(rowCount: min(currentItems.count, maxVisibleRows))
+            }
+        }
+    }
+
     private func positionPanel() {
         let screen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }) ?? NSScreen.main
-        let frame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let x = frame.midX - panelWidth / 2
-        let topY = frame.minY + frame.height * 0.76
-        let h = panel.frame.height
-        panel.setFrame(NSRect(x: x, y: topY - h, width: panelWidth, height: h), display: true)
+        let fallback = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let visibleFrames = NSScreen.screens.map { $0.visibleFrame }
+        let size = CGSize(width: panelWidth, height: panel.frame.height)
+        let origin = Self.resolvePanelOrigin(
+            savedAnchor: loadSavedAnchor(),
+            panelSize: size,
+            screens: visibleFrames,
+            fallbackScreen: fallback
+        )
+        anchorTopY = origin.y + size.height
+        panel.setFrame(NSRect(origin: origin, size: size), display: true)
     }
 
     private func resizePanel(rowCount: Int) {
         let visible = min(rowCount, maxVisibleRows)
         let newHeight = visible == 0 ? headerHeight : headerHeight + 1 + 14 + CGFloat(visible) * (rowHeight + 2)
-        let topY = panel.frame.maxY
-        panel.setFrame(NSRect(x: panel.frame.minX, y: topY - newHeight, width: panelWidth, height: newHeight), display: true)
+        let targetTopY = anchorTopY ?? panel.frame.maxY
+        var y = targetTopY - newHeight
+        if let vf = (panel.screen ?? NSScreen.main)?.visibleFrame, y < vf.minY {
+            y = min(vf.minY, vf.maxY - newHeight)
+        }
+        panel.setFrame(NSRect(x: panel.frame.minX, y: y, width: panelWidth, height: newHeight), display: true)
     }
 
     func controlTextDidChange(_ obj: Notification) {
@@ -622,9 +795,9 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
             let row = ResultRowView()
             row.translatesAutoresizingMaskIntoConstraints = false
             row.configure(item: item, index: i, selected: i == selectedIndex)
-            let click = NSClickGestureRecognizer(target: self, action: #selector(rowClicked(_:)))
-            row.addGestureRecognizer(click)
-            row.tag = i
+            row.onClick = { [weak self] flags in
+                self?.rowActivated(index: i, flags: flags)
+            }
             listStack.addArrangedSubview(row)
             NSLayoutConstraint.activate([
                 row.widthAnchor.constraint(equalToConstant: panelWidth - 16),
@@ -637,13 +810,11 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         resizePanel(rowCount: visibleItems.count)
     }
 
-    @objc private func rowClicked(_ gesture: NSClickGestureRecognizer) {
-        guard let view = gesture.view else { return }
-        selectedIndex = view.tag
+    private func rowActivated(index: Int, flags: NSEvent.ModifierFlags) {
+        selectedIndex = index
         for (i, row) in rowViews.enumerated() {
             row.isSelected = (i == selectedIndex)
         }
-        let flags = NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags
         executeSelected(cmdPressed: flags.contains(.command), optPressed: flags.contains(.option))
     }
 
@@ -695,14 +866,6 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         case .status:
             break
         }
-    }
-}
-
-private extension NSView {
-    private static var tagKey: UInt8 = 0
-    var tag: Int {
-        get { objc_getAssociatedObject(self, &Self.tagKey) as? Int ?? 0 }
-        set { objc_setAssociatedObject(self, &Self.tagKey, newValue, .OBJC_ASSOCIATION_RETAIN_NONATOMIC) }
     }
 }
 
@@ -855,6 +1018,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 menu.addItem(NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ","))
                 menu.addItem(NSMenuItem(title: "检查更新…", action: #selector(checkUpdatesFromMenu), keyEquivalent: ""))
                 menu.addItem(NSMenuItem(title: "重新扫描应用", action: #selector(rescanApps), keyEquivalent: ""))
+                menu.addItem(NSMenuItem(title: "重置窗口位置", action: #selector(resetWindowPosition), keyEquivalent: ""))
                 menu.addItem(.separator())
                 menu.addItem(NSMenuItem(title: "退出 QuickBar", action: #selector(quitApp), keyEquivalent: "q"))
                 item.menu = menu
@@ -1004,6 +1168,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func rescanApps() {
         controller.reloadApps()
+    }
+
+    @objc private func resetWindowPosition() {
+        controller.resetPanelPosition()
     }
 
     @objc private func quitApp() {
@@ -1177,6 +1345,19 @@ func runSelfTest() {
     assert(AppConfig.normalizeTranslatePrefix(" y  ") == "y ")
     assert(AppConfig.normalizeTranslatePrefix("") == "y ")
     assert(LauncherController.placeholderText(for: "tr ").contains("输入 tr 翻译"))
+    let screen1 = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    let screen2 = CGRect(x: 1440, y: 0, width: 1920, height: 1080)
+    let pSize = CGSize(width: 640, height: 56)
+    let defaultOrigin = LauncherController.resolvePanelOrigin(savedAnchor: nil, panelSize: pSize, screens: [screen1], fallbackScreen: screen1)
+    assert(defaultOrigin.x == 400 && abs(defaultOrigin.y - (900 * 0.76 - 56)) < 0.01, "Default panel origin mismatch")
+    let savedOrigin = LauncherController.resolvePanelOrigin(savedAnchor: CGPoint(x: 120, y: 500), panelSize: pSize, screens: [screen1], fallbackScreen: screen1)
+    assert(savedOrigin == CGPoint(x: 120, y: 444), "Saved panel origin mismatch")
+    let clampedOrigin = LauncherController.resolvePanelOrigin(savedAnchor: CGPoint(x: 1200, y: 950), panelSize: pSize, screens: [screen1], fallbackScreen: screen1)
+    assert(clampedOrigin == CGPoint(x: 800, y: 844), "Clamped panel origin mismatch")
+    let secondScreenOrigin = LauncherController.resolvePanelOrigin(savedAnchor: CGPoint(x: 1600, y: 700), panelSize: pSize, screens: [screen1, screen2], fallbackScreen: screen1)
+    assert(secondScreenOrigin == CGPoint(x: 1600, y: 644), "Second monitor panel origin mismatch")
+    let disconnectedOrigin = LauncherController.resolvePanelOrigin(savedAnchor: CGPoint(x: 1600, y: 700), panelSize: pSize, screens: [screen1], fallbackScreen: screen1)
+    assert(disconnectedOrigin == defaultOrigin, "Disconnected monitor fallback mismatch")
     assert(QuickTools.match(query: "ip").first != nil)
     assert(QuickTools.match(query: "now").count == 3)
     assert(QuickTools.match(query: "1700000000").count == 2)
