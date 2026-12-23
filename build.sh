@@ -96,8 +96,8 @@ if [[ "$UNIVERSAL" -eq 1 ]]; then
     "$TMP_DIR/${APP_NAME}_arm64" "$TMP_DIR/${APP_NAME}_x86_64"
 else
   ARCH="$(uname -m)"
-  echo "Building native binary (${ARCH})..."
-  swiftc -O "${FRAMEWORKS[@]}" "${SOURCES[@]}" -o "$APP_PATH/Contents/MacOS/$APP_NAME"
+  echo "Building native binary (${ARCH}, macOS 13.0+)..."
+  swiftc -O -target "${ARCH}-apple-macosx13.0" "${FRAMEWORKS[@]}" "${SOURCES[@]}" -o "$APP_PATH/Contents/MacOS/$APP_NAME"
 fi
 
 echo "Generating AppIcon.icns..."
