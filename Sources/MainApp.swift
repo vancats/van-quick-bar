@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Carbon
 import Foundation
 
@@ -422,13 +423,13 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         }
     }
 
+    var isPanelVisible: Bool { panel.isVisible }
+
     func show(prefill: String? = nil) {
         if panel.isVisible && prefill == nil {
             hide()
             return
         }
-
-        engine.reloadAppsIfNeeded()
 
         let initial = prefill ?? ""
         searchField.stringValue = initial
@@ -446,6 +447,10 @@ final class LauncherController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(searchField)
+
+        DispatchQueue.main.async { [weak self] in
+            self?.engine.reloadAppsIfNeeded()
+        }
 
         if !initial.isEmpty {
             DispatchQueue.main.async { [weak self] in
@@ -905,6 +910,67 @@ enum LaunchAtLoginStore {
     }
 }
 
+struct HotKeyTapBinding {
+    let id: UInt32
+    let keyCode: UInt32
+    let flags: CGEventFlags
+}
+
+final class HotKeyTapMatcher {
+    static let relevantModifierMask: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
+    private var bindings: [HotKeyTapBinding] = []
+    private var swallowedKeyCodes: [UInt32: TimeInterval] = [:]
+
+    static func cgFlags(fromCarbonModifiers mods: UInt32) -> CGEventFlags {
+        var flags: CGEventFlags = []
+        if (mods & UInt32(cmdKey)) != 0 { flags.insert(.maskCommand) }
+        if (mods & UInt32(optionKey)) != 0 { flags.insert(.maskAlternate) }
+        if (mods & UInt32(controlKey)) != 0 { flags.insert(.maskControl) }
+        if (mods & UInt32(shiftKey)) != 0 { flags.insert(.maskShift) }
+        return flags
+    }
+
+    func update(bindings: [HotKeyTapBinding]) {
+        self.bindings = bindings
+        swallowedKeyCodes.removeAll()
+    }
+
+    func clearSwallowed() {
+        swallowedKeyCodes.removeAll()
+    }
+
+    func process(
+        type: CGEventType,
+        keyCode: UInt32,
+        flags: CGEventFlags,
+        isRepeat: Bool,
+        now: TimeInterval
+    ) -> (swallow: Bool, triggerID: UInt32?) {
+        swallowedKeyCodes = swallowedKeyCodes.filter { $0.value > now }
+
+        switch type {
+        case .keyDown:
+            if isRepeat, swallowedKeyCodes[keyCode] != nil {
+                swallowedKeyCodes[keyCode] = now + 1.5
+                return (true, nil)
+            }
+            let normalized = flags.intersection(Self.relevantModifierMask)
+            if let match = bindings.first(where: { $0.keyCode == keyCode && $0.flags == normalized }) {
+                swallowedKeyCodes[keyCode] = now + 1.5
+                return (true, isRepeat ? nil : match.id)
+            }
+            return (false, nil)
+        case .keyUp:
+            if swallowedKeyCodes.removeValue(forKey: keyCode) != nil {
+                return (true, nil)
+            }
+            return (false, nil)
+        default:
+            return (false, nil)
+        }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let showNotification = Notification.Name("me.vancats.quickbar.show")
     private static let launchPromptKey = "QuickBar.hasPromptedLaunchAtLogin"
@@ -917,6 +983,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let updateManager = UpdateManager()
     private var hotKeyRefs: [EventHotKeyRef?] = []
     private var eventHandlerInstalled = false
+    private var eventTap: CFMachPort?
+    private var eventTapSource: CFRunLoopSource?
+    private let tapMatcher = HotKeyTapMatcher()
+    private var hotKeysSuspended = false
+    private var pendingHideHotKeyID: UInt32?
+    private var pendingHideFallbackWork: DispatchWorkItem?
     private var config = ConfigStore.loadConfig()
 
     static weak var shared: AppDelegate?
@@ -956,6 +1028,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         controller?.show(prefill: nil)
         return false
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        // Automatically upgrade from Carbon fallback to CGEventTap once Accessibility is granted
+        if eventTap == nil && !hotKeysSuspended && AXIsProcessTrusted() {
+            unregisterHotKeys()
+            _ = registerHotKeys()
+        }
     }
 
     private func setupMainMenuForEditing() {
@@ -1055,6 +1135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 },
                 onSuspendHotKeys: { [weak self] suspended in
                     guard let self else { return }
+                    self.hotKeysSuspended = suspended
                     if suspended {
                         self.unregisterHotKeys()
                     } else {
@@ -1181,13 +1262,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func installHotKeyHandlerIfNeeded() {
         guard !eventHandlerInstalled else { return }
         eventHandlerInstalled = true
-        var eventType = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: UInt32(kEventHotKeyPressed)
-        )
+        var eventTypes = [
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased)),
+        ]
         InstallEventHandler(
             GetApplicationEventTarget(),
             { _, event, _ -> OSStatus in
+                guard let event else { return noErr }
                 var hotKeyID = EventHotKeyID()
                 let err = GetEventParameter(
                     event,
@@ -1199,24 +1281,137 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     &hotKeyID
                 )
                 if err == noErr {
-                    DispatchQueue.main.async {
-                        if hotKeyID.id == 1 {
-                            AppDelegate.shared?.openSearch()
-                        } else if hotKeyID.id == 2 {
-                            AppDelegate.shared?.openTranslate()
-                        }
+                    let kind = GetEventKind(event)
+                    if kind == UInt32(kEventHotKeyPressed) {
+                        AppDelegate.shared?.handleCarbonHotKeyPressed(id: hotKeyID.id)
+                    } else if kind == UInt32(kEventHotKeyReleased) {
+                        AppDelegate.shared?.handleCarbonHotKeyReleased(id: hotKeyID.id)
                     }
                 }
                 return noErr
             },
-            1,
-            &eventType,
+            eventTypes.count,
+            &eventTypes,
             nil,
             nil
         )
     }
 
+    private func handleCarbonHotKeyPressed(id: UInt32) {
+        if id == 1 {
+            if controller.isPanelVisible {
+                // Keep panel focused until Space is released so keyUp isn't leaked to the previous app
+                pendingHideHotKeyID = id
+                pendingHideFallbackWork?.cancel()
+                let fallback = DispatchWorkItem { [weak self] in
+                    guard let self, self.pendingHideHotKeyID == id else { return }
+                    self.pendingHideHotKeyID = nil
+                    self.controller.hide()
+                }
+                pendingHideFallbackWork = fallback
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: fallback)
+            } else {
+                openSearch()
+            }
+        } else if id == 2 {
+            pendingHideHotKeyID = nil
+            pendingHideFallbackWork?.cancel()
+            openTranslate()
+        }
+    }
+
+    private func handleCarbonHotKeyReleased(id: UInt32) {
+        if pendingHideHotKeyID == id {
+            pendingHideHotKeyID = nil
+            pendingHideFallbackWork?.cancel()
+            pendingHideFallbackWork = nil
+            controller.hide()
+        }
+    }
+
+    private func triggerHotKeyFromTap(id: UInt32) {
+        DispatchQueue.main.async { [weak self] in
+            if id == 1 {
+                self?.openSearch()
+            } else if id == 2 {
+                self?.openTranslate()
+            }
+        }
+    }
+
+    private func tearDownEventTap() {
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+            eventTap = nil
+        }
+        if let src = eventTapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
+            eventTapSource = nil
+        }
+        tapMatcher.clearSwallowed()
+    }
+
+    private func installEventTap(bindings: [HotKeyTapBinding]) -> Bool {
+        tearDownEventTap()
+        guard AXIsProcessTrusted() else { return false }
+
+        tapMatcher.update(bindings: bindings)
+        let mask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: CGEventMask(mask),
+            callback: { _, type, event, userInfo in
+                guard let userInfo else { return Unmanaged.passUnretained(event) }
+                let delegate = Unmanaged<AppDelegate>.fromOpaque(userInfo).takeUnretainedValue()
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    if let activeTap = delegate.eventTap, AXIsProcessTrusted() {
+                        CGEvent.tapEnable(tap: activeTap, enable: true)
+                    } else {
+                        DispatchQueue.main.async { [weak delegate] in
+                            guard let delegate, !delegate.hotKeysSuspended else { return }
+                            delegate.unregisterHotKeys()
+                            _ = delegate.registerHotKeys()
+                        }
+                    }
+                    return Unmanaged.passUnretained(event)
+                }
+
+                let keyCode = UInt32(event.getIntegerValueField(.keyboardEventKeycode))
+                let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+                let decision = delegate.tapMatcher.process(
+                    type: type,
+                    keyCode: keyCode,
+                    flags: event.flags,
+                    isRepeat: isRepeat,
+                    now: CFAbsoluteTimeGetCurrent()
+                )
+                if let id = decision.triggerID {
+                    delegate.triggerHotKeyFromTap(id: id)
+                }
+                return decision.swallow ? nil : Unmanaged.passUnretained(event)
+            },
+            userInfo: selfPtr
+        ) else {
+            return false
+        }
+
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        eventTap = tap
+        eventTapSource = source
+        return true
+    }
+
     private func unregisterHotKeys() {
+        pendingHideHotKeyID = nil
+        pendingHideFallbackWork?.cancel()
+        pendingHideFallbackWork = nil
+        tearDownEventTap()
         for ref in hotKeyRefs {
             if let ref {
                 UnregisterEventHotKey(ref)
@@ -1233,6 +1428,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             (2, config.translateHotkey),
         ]
         var failures: [String] = []
+        var parsedBindings: [(id: UInt32, label: String, keyCode: UInt32, modifiers: UInt32)] = []
 
         for (id, label) in bindings {
             guard let pair = HotKeyCodec.parse(label) else {
@@ -1240,21 +1436,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 fputs("Invalid hotkey spec: \(label)\n", stderr)
                 continue
             }
+            parsedBindings.append((id, label, pair.keyCode, pair.modifiers))
+        }
+
+        if failures.isEmpty {
+            let tapBindings = parsedBindings.map {
+                HotKeyTapBinding(
+                    id: $0.id,
+                    keyCode: $0.keyCode,
+                    flags: HotKeyTapMatcher.cgFlags(fromCarbonModifiers: $0.modifiers)
+                )
+            }
+            if installEventTap(bindings: tapBindings) {
+                for b in parsedBindings {
+                    print("Registered event-tap hotkey \(b.id): \(b.label)")
+                }
+                fflush(stdout)
+                return []
+            }
+        }
+
+        for b in parsedBindings {
             var ref: EventHotKeyRef?
-            let status = RegisterEventHotKey(
-                pair.keyCode,
-                pair.modifiers,
-                EventHotKeyID(signature: sig, id: id),
+            var status = RegisterEventHotKey(
+                b.keyCode,
+                b.modifiers,
+                EventHotKeyID(signature: sig, id: b.id),
                 GetApplicationEventTarget(),
-                0,
+                OptionBits(kEventHotKeyExclusive),
                 &ref
             )
+            if status != noErr {
+                status = RegisterEventHotKey(
+                    b.keyCode,
+                    b.modifiers,
+                    EventHotKeyID(signature: sig, id: b.id),
+                    GetApplicationEventTarget(),
+                    0,
+                    &ref
+                )
+            }
             if status == noErr {
                 hotKeyRefs.append(ref)
-                print("Registered hotkey \(id): \(label)")
+                print("Registered hotkey \(b.id): \(b.label)")
             } else {
-                failures.append(HotKeyCodec.displayString(for: label))
-                fputs("Failed to register hotkey \(label): \(status)\n", stderr)
+                failures.append(HotKeyCodec.displayString(for: b.label))
+                fputs("Failed to register hotkey \(b.label): \(status)\n", stderr)
             }
         }
         fflush(stdout)
@@ -1269,7 +1496,23 @@ func runSelfTest() {
     let p2 = HotKeyCodec.parse("opt+cmd+k")
     assert(p2?.keyCode == UInt32(kVK_ANSI_K) && p2?.modifiers == UInt32(optionKey | cmdKey), "opt+cmd+k parse failed")
     assert(HotKeyCodec.displayString(for: "opt+cmd+space") == "⌥⌘Space", "displayString failed")
-    print("[PASS] HotKeyCodec verified")
+    let matcher = HotKeyTapMatcher()
+    matcher.update(bindings: [
+        HotKeyTapBinding(id: 1, keyCode: UInt32(kVK_Space), flags: [.maskCommand]),
+        HotKeyTapBinding(id: 2, keyCode: UInt32(kVK_Space), flags: [.maskCommand, .maskAlternate]),
+    ])
+    let rDown = matcher.process(type: .keyDown, keyCode: UInt32(kVK_Space), flags: [.maskCommand, .maskAlternate], isRepeat: false, now: 10.0)
+    assert(rDown.swallow && rDown.triggerID == 2, "Expected cmd+opt+space keyDown swallowed and triggered")
+    let rRepeatNoMods = matcher.process(type: .keyDown, keyCode: UInt32(kVK_Space), flags: [], isRepeat: true, now: 10.2)
+    assert(rRepeatNoMods.swallow && rRepeatNoMods.triggerID == nil, "Expected leaked repeat space swallowed")
+    let rUpNoMods = matcher.process(type: .keyUp, keyCode: UInt32(kVK_Space), flags: [], isRepeat: false, now: 10.3)
+    assert(rUpNoMods.swallow && rUpNoMods.triggerID == nil, "Expected bare space keyUp swallowed after hotkey")
+    let rNormalSpace = matcher.process(type: .keyDown, keyCode: UInt32(kVK_Space), flags: [], isRepeat: false, now: 10.4)
+    assert(!rNormalSpace.swallow && rNormalSpace.triggerID == nil, "Normal space must pass through")
+    _ = matcher.process(type: .keyDown, keyCode: UInt32(kVK_Space), flags: [.maskCommand], isRepeat: false, now: 20.0)
+    let rAfterTTL = matcher.process(type: .keyUp, keyCode: UInt32(kVK_Space), flags: [], isRepeat: false, now: 22.0)
+    assert(!rAfterTTL.swallow, "Swallowed keyCode must expire after TTL")
+    print("[PASS] HotKeyCodec & HotKeyTapMatcher verified")
 
     // 2. Legacy config backward-compatibility test
     let legacyJSON = #"{"mainHotkey":"cmd+space","translateHotkey":"opt+cmd+space","translatePrefix":"y ","youdaoAppKey":"k","youdaoSecret":"s"}"#

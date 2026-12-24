@@ -80,6 +80,7 @@ SOURCES=(
 
 FRAMEWORKS=(
   -framework AppKit
+  -framework ApplicationServices
   -framework Carbon
   -framework CoreServices
   -framework CryptoKit
